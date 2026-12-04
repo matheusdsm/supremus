@@ -12,11 +12,11 @@
 
 local CFG = {
     -- Percepcao humana (desativada automaticamente no Modo Treino)
-    reacao_min = 13, -- casual: 16, realista: 13, torneio: 10
-    reacao_max = 21, -- casual: 26, realista: 21, torneio: 18
-    chance_erro = 0.07, -- casual: 0.12, realista: 0.07, torneio: 0.05
-    chance_defesa = 0.60, -- casual: 0.45, realista: 0.60, torneio: 0.65
-    chance_manter_defesa = 0.80, -- casual: 0.65, realista: 0.80, torneio: 0.85
+    reacao_min = 10, -- casual: 16, realista: 13, torneio: 10
+    reacao_max = 18, -- casual: 26, realista: 21, torneio: 18
+    chance_erro = 0.05, -- casual: 0.12, realista: 0.07, torneio: 0.05
+    chance_defesa = 0.65, -- casual: 0.45, realista: 0.60, torneio: 0.65
+    chance_manter_defesa = 0.85, -- casual: 0.65, realista: 0.80, torneio: 0.85
     -- Distancias e fisica
     perto = 72,
     longe = 155,
