@@ -1,3 +1,5 @@
+![Banner do projeto](assets/cover.png)
+
 # Supremus — Human Adaptive Sparring & Self-Play RL para KOF '98
 
 Bot de **Reinforcement Learning (RL)** em Lua desenvolvido para o emulador **FinalBurn Neo (FBNeo)**, focado em criar um oponente adaptativo com tempo de reação e comportamento humanos para *The King of Fighters '98* (MVS/AES), além de contar com um modo autônomo de treinamento via **Self-Play**.
