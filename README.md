@@ -1,4 +1,4 @@
-![Banner do projeto](assets/cover.png)
+![Banner do projeto](assets/cover.jpg)
 
 # Supremus — Human Adaptive Sparring & Self-Play RL para KOF '98
 
