@@ -143,6 +143,20 @@ local function sanitizar_numero(v, fallback)
     return clamp(v, -CFG.limite_valor_rl, CFG.limite_valor_rl)
 end
 
+local function garantir_acao_na_lista(lista, acao)
+    for _, ac in ipairs(lista) do
+        if ac == acao then
+            return lista
+        end
+    end
+    local copia = {}
+    for i = 1, #lista do
+        copia[i] = lista[i]
+    end
+    copia[#copia + 1] = acao
+    return copia
+end
+
 local function safe_read_word(addr)
     local ok, value =
         pcall(
@@ -523,15 +537,64 @@ local function vtarget_value(s)
     return V_TARGET[s]
 end
 
-local function atualizar_aprendizado(pend, reward, proximo, lista_prox)
+local function set_vtarget_value(s, v)
+    if s == nil then
+        return 0
+    end
+    local limpo = sanitizar_numero(v, 0)
+    V_TARGET[s] = limpo
+    return limpo
+end
+
+-- Atualiza os logits softmax de todas as acoes disponiveis no estado s.
+-- Inclui o fator 1/temperatura para casar com probabilidade().
+local function atualizar_politica_softmax(s, a, lista_acoes, passo, decay, beta_entropia, alpha_entropia)
+    if not lista_acoes or #lista_acoes == 0 then
+        return politica_value(s, a)
+    end
+
+    local inv_temp = 1 / math.max(0.05, CFG.temperatura)
+    local probs = {}
+    local entropia = 0
+
+    for _, ac in ipairs(lista_acoes) do
+        local p_ac = math.max(1e-6, probabilidade(s, ac, lista_acoes))
+        probs[ac] = p_ac
+        if beta_entropia and beta_entropia ~= 0 then
+            entropia = entropia - p_ac * math.log(p_ac)
+        end
+    end
+
+    if probs[a] == nil then
+        return politica_value(s, a)
+    end
+
+    for _, ac in ipairs(lista_acoes) do
+        local p_ac = probs[ac]
+        local grad_pg = ((ac == a) and (1 - p_ac) or (-p_ac)) * inv_temp
+        local delta = passo * grad_pg
+
+        if beta_entropia and beta_entropia ~= 0 then
+            local grad_h = -p_ac * (math.log(p_ac) + entropia) * inv_temp
+            delta = delta + (alpha_entropia or 1) * beta_entropia * grad_h
+        end
+
+        local atual = politica_value(s, ac)
+        set_politica_value(s, ac, atual * decay + delta)
+    end
+
+    return politica_value(s, a)
+end
+
+local function atualizar_aprendizado(pend, reward, proximo, lista_prox, terminal)
     if not pend or not pend.estado or not pend.acao then
         return
     end
     local s, a = pend.estado, pend.acao
     local antigo = qvalue(s, a)
-    local max_futuro, proxima_acao = 0, nil
+    local max_futuro = 0
 
-    if lista_prox and #lista_prox > 0 then
+    if not terminal and lista_prox and #lista_prox > 0 then
         max_futuro = -math.huge
         for _, ac in ipairs(lista_prox) do
             max_futuro = math.max(max_futuro, qvalue(proximo, ac))
@@ -546,13 +609,20 @@ local function atualizar_aprendizado(pend, reward, proximo, lista_prox)
         registrar_q_update("Q", s, a, reward, antigo, novo)
     elseif modo == "DQN" then
         -- DQN tabular: Experience Replay + Target Table (sincronizada a cada 15 updates)
-        dqn_replay[#dqn_replay + 1] = {s = s, a = a, r = reward, prox = proximo, lista = lista_prox}
+        dqn_replay[#dqn_replay + 1] = {
+            s = s,
+            a = a,
+            r = reward,
+            prox = proximo,
+            lista = lista_prox,
+            term = terminal and true or false
+        }
         if #dqn_replay > 200 then
             table.remove(dqn_replay, 1)
         end
 
         local max_target = 0
-        if lista_prox and #lista_prox > 0 then
+        if not terminal and lista_prox and #lista_prox > 0 then
             max_target = -math.huge
             for _, ac in ipairs(lista_prox) do
                 max_target = math.max(max_target, qtarget_value(proximo, ac))
@@ -567,7 +637,7 @@ local function atualizar_aprendizado(pend, reward, proximo, lista_prox)
         for _ = 1, amostras do
             local exp = dqn_replay[math.random(#dqn_replay)]
             local max_t = 0
-            if exp.lista and #exp.lista > 0 then
+            if not exp.term and exp.lista and #exp.lista > 0 then
                 max_t = -math.huge
                 for _, ac in ipairs(exp.lista) do
                     max_t = math.max(max_t, qtarget_value(exp.prox, ac))
@@ -585,7 +655,7 @@ local function atualizar_aprendizado(pend, reward, proximo, lista_prox)
     elseif modo == "SARSA" then
         -- Expected SARSA: media ponderada das acoes futuras conforme epsilon_atual
         local esperado = 0
-        if lista_prox and #lista_prox > 0 then
+        if not terminal and lista_prox and #lista_prox > 0 then
             local n = #lista_prox
             local peso_expl = epsilon_atual / n
             local melhores = 0
@@ -605,77 +675,104 @@ local function atualizar_aprendizado(pend, reward, proximo, lista_prox)
         local novo = set_qvalue(s, a, antigo + CFG.alpha * (alvo - antigo))
         registrar_q_update("Q", s, a, reward, antigo, novo)
     elseif modo == "TD_LEARNING" then
-        -- TD(0) guiado pelo valor de estado V(s)
-        local delta = reward + CFG.gamma * valor_estado(proximo) - valor_estado(s)
-        set_valor_estado(s, valor_estado(s) + CFG.alpha * delta)
-        local novo = set_qvalue(s, a, antigo + CFG.alpha * (reward + CFG.gamma * valor_estado(proximo) - antigo))
+        -- TD(0) guiado pelo valor de estado V(s) (salva v_prox antes de alterar V[s])
+        local v_s = valor_estado(s)
+        local v_prox = terminal and 0 or valor_estado(proximo)
+        local alvo_v = reward + CFG.gamma * v_prox
+        set_valor_estado(s, v_s + CFG.alpha * (alvo_v - v_s))
+        local novo = set_qvalue(s, a, antigo + CFG.alpha * (alvo_v - antigo))
         registrar_q_update("Q", s, a, reward, antigo, novo)
     elseif modo == "MONTE_CARLO" then
         -- Monte Carlo por episodio/horizonte
         trajetoria[#trajetoria + 1] = {estado = s, acao = a, reward = reward}
-        if #trajetoria >= CFG.horizonte_mc then
+        if terminal or #trajetoria >= CFG.horizonte_mc then
             atualizar_mc()
         end
     elseif modo == "REINFORCE" then
-        -- Policy Gradient com baseline V(s) e vantagem TD
-        local p = probabilidade(s, a, pend.lista_acoes)
+        -- Policy Gradient online (Actor-Critic TD(0)) com gradiente softmax completo
         local baseline = valor_estado(s)
-        local vantagem = reward + CFG.gamma * valor_estado(proximo) - baseline
+        local v_prox = terminal and 0 or valor_estado(proximo)
+        local vantagem = reward + CFG.gamma * v_prox - baseline
         local p_antigo = politica_value(s, a)
-        local p_novo = set_politica_value(s, a, p_antigo * 0.999 + CFG.alpha * vantagem * (1 - p))
+
+        local p_novo = atualizar_politica_softmax(
+            s, a, pend.lista_acoes, CFG.alpha * vantagem, 0.999
+        )
+
         set_valor_estado(s, baseline + CFG.lambda_critic * vantagem)
         registrar_q_update("POLICY", s, a, reward, p_antigo, p_novo)
     elseif modo == "PPO" then
-        -- PPO com vantagem TD e 3 mini-epocas para o clip_ppo atuar
-        local p_old = math.max(0.0001, pend.prob_old or 0.1)
-        local advantage = reward + CFG.gamma * valor_estado(proximo) - valor_estado(s)
+        -- PPO tabular: interrompe o passo quando o ratio cruza o clip na direcao da vantagem
+        local p_old = math.max(1e-6, pend.prob_old or 0.1)
+        local v_s = valor_estado(s)
+        local v_prox = terminal and 0 or valor_estado(proximo)
+        local advantage = reward + CFG.gamma * v_prox - v_s
         local p_antigo = politica_value(s, a)
         local p_novo = p_antigo
+
         for _ = 1, 3 do
-            local p_new = math.max(0.0001, probabilidade(s, a, pend.lista_acoes))
+            local p_new = math.max(1e-6, probabilidade(s, a, pend.lista_acoes))
             local ratio = p_new / p_old
-            local clipped = clamp(ratio, 1 - CFG.clip_ppo, 1 + CFG.clip_ppo)
-            local atual_pol = politica_value(s, a)
-            p_novo =
-                set_politica_value(
-                s,
-                a,
-                atual_pol * 0.9995 + (CFG.alpha * 0.5) * math.min(ratio * advantage, clipped * advantage)
+
+            local excedeu_cima = (advantage > 0 and ratio >= 1 + CFG.clip_ppo)
+            local excedeu_baixo = (advantage < 0 and ratio <= 1 - CFG.clip_ppo)
+            if excedeu_cima or excedeu_baixo then
+                break
+            end
+
+            p_novo = atualizar_politica_softmax(
+                s, a, pend.lista_acoes, (CFG.alpha * 0.5) * ratio * advantage, 0.9995
             )
         end
-        set_valor_estado(s, valor_estado(s) + CFG.lambda_critic * advantage)
+
+        set_valor_estado(s, v_s + CFG.lambda_critic * advantage)
         registrar_q_update("POLICY", s, a, reward, p_antigo, p_novo)
     elseif modo == "TRPO" then
-        -- TRPO com passo limitado por KL e piso em p=0.05 contra explosoes
-        local p = math.max(0.05, probabilidade(s, a, pend.lista_acoes))
-        local vantagem = reward + CFG.gamma * valor_estado(proximo) - valor_estado(s)
+        -- Aproximacao tabular com passo limitado por kl_trpo_max (sem divisao extra por p)
+        local v_s = valor_estado(s)
+        local v_prox = terminal and 0 or valor_estado(proximo)
+        local vantagem = reward + CFG.gamma * v_prox - v_s
         local passo_kl = math.min(CFG.alpha, math.sqrt(CFG.kl_trpo_max) / (1 + math.abs(vantagem)))
         local p_antigo = politica_value(s, a)
-        local p_novo = set_politica_value(s, a, p_antigo * 0.999 + passo_kl * (vantagem * (1 - p)) / p)
-        set_valor_estado(s, valor_estado(s) + CFG.lambda_critic * vantagem)
+
+        local p_novo = atualizar_politica_softmax(
+            s, a, pend.lista_acoes, passo_kl * vantagem, 0.999
+        )
+
+        set_valor_estado(s, v_s + CFG.lambda_critic * vantagem)
         registrar_q_update("POLICY", s, a, reward, p_antigo, p_novo)
     elseif modo == "A3C" then
-        -- Actor-Critic com regularizacao de entropia (mantem mix-ups vivos)
-        local p = math.max(0.0001, probabilidade(s, a, pend.lista_acoes))
-        local vantagem = reward + CFG.gamma * valor_estado(proximo) - valor_estado(s)
-        local bonus_entropia = -0.01 * math.log(p)
+        -- Actor-Critic com gradiente exato de regularizacao de entropia (mantem mix-ups vivos)
+        local v_s = valor_estado(s)
+        local v_prox = terminal and 0 or valor_estado(proximo)
+        local vantagem = reward + CFG.gamma * v_prox - v_s
         local p_antigo = politica_value(s, a)
-        local p_novo = set_politica_value(s, a, p_antigo * 0.999 + CFG.alpha * (vantagem + bonus_entropia))
-        set_valor_estado(s, valor_estado(s) + CFG.lambda_critic * vantagem)
+
+        local p_novo = atualizar_politica_softmax(
+            s, a, pend.lista_acoes, CFG.alpha * vantagem, 0.999, 0.01, CFG.alpha
+        )
+
+        set_valor_estado(s, v_s + CFG.lambda_critic * vantagem)
         registrar_q_update("POLICY", s, a, reward, p_antigo, p_novo)
     elseif modo == "DDPG" then
-        -- Actor-Critic com Target Critic via Polyak averaging (tau = 0.05)
+        -- Actor-Critic discreto com Target Critic via Polyak averaging (tau = 0.05)
         local tau = 0.05
         local v_s = valor_estado(s)
-        local alvo_v = reward + CFG.gamma * vtarget_value(proximo)
+        local v_prox_t = terminal and 0 or vtarget_value(proximo)
+        local alvo_v = reward + CFG.gamma * v_prox_t
         local vantagem = alvo_v - v_s
         local p_antigo = politica_value(s, a)
-        local p_novo = set_politica_value(s, a, p_antigo * 0.999 + CFG.alpha * vantagem)
+
+        local p_novo = atualizar_politica_softmax(
+            s, a, pend.lista_acoes, CFG.alpha * vantagem, 0.999
+        )
+
         local v_novo = set_valor_estado(s, v_s + CFG.lambda_critic * vantagem)
-        V_TARGET[s] = (1 - tau) * vtarget_value(s) + tau * v_novo
+        set_vtarget_value(s, (1 - tau) * vtarget_value(s) + tau * v_novo)
         registrar_q_update("POLICY", s, a, reward, p_antigo, p_novo)
     end
 end
+
 acoes_para = function(ctx)
     if ctx == "perto" then
         return {"chute_baixo", "soco_forte", "agachar", "recuar", "pulinho", "rolar", "esperar"}
@@ -686,9 +783,11 @@ acoes_para = function(ctx)
     end
     return {"andar", "recuar", "pulinho", "correr", "esperar", "agachar", "meia_lua", "rolar"}
 end
+
 local function P(d, b, n)
     return {d = d or {}, b = b or {}, n = n}
 end
+
 local function construir_acao(nome)
     if nome == "andar" then
         return {P({"F"}, {}, math.random(8, 18))}
@@ -717,6 +816,7 @@ local function construir_acao(nome)
     end
     return {P({}, {}, 8)}
 end
+
 local function duracao(seq)
     local n = 0
     for _, item in ipairs(seq) do
@@ -724,6 +824,7 @@ local function duracao(seq)
     end
     return n
 end
+
 local function salvar()
     local f, err = io.open(CFG.persistencia, "w")
     if not f then
@@ -759,6 +860,7 @@ local function salvar()
     ultimo_save = "salvo"
     return true
 end
+
 local function carregar()
     local f = io.open(CFG.persistencia, "r")
     if not f then
@@ -804,6 +906,7 @@ local function carregar()
     sincronizar_q_target()
     ultimo_save = "carregado"
 end
+
 local function resetar_aprendizado()
     Q, V, POLICY, trajetoria = {}, {}, {}, {}
     Q_TARGET, V_TARGET, dqn_replay, dqn_steps = {}, {}, {}, 0
@@ -840,6 +943,7 @@ local function resetar_aprendizado()
     end
     salvar()
 end
+
 local function aplicar_recompensa(o)
     if not pendente then
         return
@@ -858,7 +962,8 @@ local function aplicar_recompensa(o)
         reward = clamp(reward, -CFG.recompensa_max, CFG.recompensa_max)
         local proximo = chave_estado(o)
         local lista_prox = acoes_para(contexto(o))
-        atualizar_aprendizado(pendente, reward, proximo, lista_prox)
+        local terminal = (o.hp1 <= 0 or o.hp2 <= 0)
+        atualizar_aprendizado(pendente, reward, proximo, lista_prox, terminal)
         ultimo_reward = reward
         total_aprendizados = total_aprendizados + 1
         epsilon_atual = math.max(CFG.epsilon_min, epsilon_atual * CFG.epsilon_decay)
@@ -875,8 +980,9 @@ local function aplicar_recompensa(o)
     pendente = nil
     atacou_na_janela = false
 end
+
 local function iniciar_defesa(o, aereo, minf, maxf)
-    local nome_def = aereo and "defender_pe" or "defesa"
+    local nome_def = aereo and "defender_pe" or "agachar"
     local dur = math.random(minf, maxf)
     local direcao = aereo and {"T"} or ((math.random() < 0.80) and {"Dn", "T"} or {"T"})
     defendendo = true
@@ -887,7 +993,7 @@ local function iniciar_defesa(o, aereo, minf, maxf)
     -- Corrige o bug da V3: substitui o pendente antigo para nao corromper a Q-table
     local ctx = contexto(o)
     local s = chave_estado(o)
-    local lista = acoes_para(ctx)
+    local lista = garantir_acao_na_lista(acoes_para(ctx), nome_def)
     pendente = {
         estado = s,
         acao = nome_def,
@@ -899,18 +1005,21 @@ local function iniciar_defesa(o, aereo, minf, maxf)
         avaliar_em = frame + dur + CFG.janela_aval
     }
 end
+
 local function decidir(o)
     contexto_atual = contexto(o)
     atraso = modo_treino and 0 or math.random(CFG.reacao_min, CFG.reacao_max)
     local s = chave_estado(o)
     local lista = acoes_para(contexto_atual)
     if not modo_treino and math.random() < CFG.chance_erro then
+        local lista_err = garantir_acao_na_lista(lista, "esperar")
         politica_value(s, "esperar")
-        return "esperar", construir_acao("esperar"), s, lista, 1 / #lista
+        return "esperar", construir_acao("esperar"), s, lista_err, probabilidade(s, "esperar", lista_err)
     end
     local nome, prob = escolher_proxima(s, lista)
     return nome, construir_acao(nome), s, lista, prob
 end
+
 local function aplicar_controle(player_prefix, o, p_passo)
     local frente, tras = "Right", "Left"
     if player_prefix == "P2 " and o.x1 < o.x2 then
@@ -936,6 +1045,7 @@ local function aplicar_controle(player_prefix, o, p_passo)
     end
     joypad.set(saida)
 end
+
 local function executar_passo_p2(o)
     if restante <= 0 then
         if #fila == 0 then
@@ -949,6 +1059,7 @@ local function executar_passo_p2(o)
     restante = restante - 1
     return true
 end
+
 -- Sparring partner automatico para P1 no Modo Treino
 local function executar_selfplay_p1(o)
     if restante_p1 <= 0 then
@@ -972,6 +1083,7 @@ local function executar_selfplay_p1(o)
     aplicar_controle("P1 ", o, passo_p1)
     restante_p1 = restante_p1 - 1
 end
+
 local function reiniciar_runtime()
     historico = {}
     frame = 0
@@ -985,6 +1097,7 @@ local function reiniciar_runtime()
     atacou_na_janela = false
     aplicar_controle("P2 ", {x1 = 0, x2 = 100}, nil)
 end
+
 local function tick()
     if not ligado then
         return
@@ -1067,6 +1180,7 @@ local function tick()
     end
     executar_passo_p2(percebido)
 end
+
 -- Scanner para diagnosticar enderecos de HP caso use ROM hack
 local function escanear_ram_hp()
     print("=== SCANNER DE HP KOF 98 ===")
@@ -1088,7 +1202,9 @@ local function escanear_ram_hp()
     )
     ultimo_status = "scan impresso no console Lua"
 end
+
 carregar()
+
 input.registerhotkey(
     1,
     function()
@@ -1097,18 +1213,21 @@ input.registerhotkey(
         ultimo_status = ligado and "BOT ON" or "BOT OFF"
     end
 )
+
 input.registerhotkey(
     2,
     function()
         resetar_aprendizado()
     end
 )
+
 input.registerhotkey(
     3,
     function()
         salvar()
     end
 )
+
 local ORDEM_ALGORITMOS = {
     "PPO",
     "Q_LEARNING",
@@ -1121,6 +1240,7 @@ local ORDEM_ALGORITMOS = {
     "MONTE_CARLO",
     "TD_LEARNING"
 }
+
 input.registerhotkey(
     4,
     function()
@@ -1136,6 +1256,7 @@ input.registerhotkey(
         ultimo_status = "algo: " .. CFG.algoritmo
     end
 )
+
 input.registerhotkey(
     5,
     function()
@@ -1153,18 +1274,21 @@ input.registerhotkey(
         end
     end
 )
+
 input.registerhotkey(
     6,
     function()
         escanear_ram_hp()
     end
 )
+
 savestate.registerload(
     function()
         reiniciar_runtime()
         ultimo_status = "savestate carregado"
     end
 )
+
 pcall(
     function()
         if emu.registerexit then
@@ -1176,7 +1300,9 @@ pcall(
         end
     end
 )
+
 emu.registerbefore(tick)
+
 if CFG.mostrar_hud then
     gui.register(
         function()
@@ -1203,4 +1329,5 @@ if CFG.mostrar_hud then
         end
     )
 end
+
 print("KOF98 AI V4 carregada! HP corrigido para offset 0x139.")
